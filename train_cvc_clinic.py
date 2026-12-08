@@ -27,9 +27,9 @@ if not 0 <= args.seed < 2**32:
     parser.error("--seed must be in [0, 2**32).")
 SEED = args.seed
 SPLIT_SEED = 42
-RUN_VARIANT = ("resnet101_gn8_epoch_seeded" if args.pipeline == "epoch-seeded"
-               else "resnet101_gn8_trainable_fusion")
-RUN_DIR = (args.output_dir or PROJECT_ROOT / "CVC_GN8_results" / "single_runs" / RUN_VARIANT / f"seed_{SEED}").resolve()
+RUN_VARIANT = ("resnet101_epoch_seeded" if args.pipeline == "epoch-seeded"
+               else "resnet101_tf_data")
+RUN_DIR = (args.output_dir or PROJECT_ROOT / "CVC_TASCA_results" / "single_runs" / RUN_VARIANT / f"seed_{SEED}").resolve()
 
 
 import numpy as np
@@ -59,7 +59,7 @@ DATASET_PATH = str((args.dataset or PROJECT_ROOT / 'CVC-ClinicDB').expanduser().
 # ==========================================================
 # 🔧 GLOBAL CONFIGURATION: Set Variant Name for Saving once
 # ==========================================================
-VARIANT = 'CVC-ResNet101-TASCA-GN8'
+VARIANT = 'CVC-ResNet101-TASCA'
 def has_expected_structure(root):
     """Check if folder has the expected CVC-ClinicDB structure"""
     return (os.path.isdir(os.path.join(root, 'Original')) and
@@ -813,7 +813,7 @@ protocol = {
     "dataset": "CVC-ClinicDB",
     "model": "ImageNet ResNet-101 + TASCA",
     "fusion_groups": 8,
-    "stage2_normalization": "Fusion GN8 scale and offset trainable. Encoder BatchNorm and decoder GroupNorm frozen.",
+    "stage2_normalization": "Fusion normalization keeps trainable scale and offset. Encoder BatchNorm and decoder GroupNorm are frozen.",
     "training_seed": SEED,
     "split_seed": SPLIT_SEED,
     "split_type": "frame-level 70/20/10",
@@ -908,7 +908,7 @@ val_ds_stage2 = make_eval_ds(X_val, Y_val, 4)
 print("🔓 STAGE 2: Unfreezing Encoder for End-to-End Fine-Tuning")
 
 # Keep only the four fusion GroupNorm layers trainable among normalization layers.
-# The decoder GroupNorm uses one group per channel, distinct from the GN8 fusion.
+# The decoder uses one normalization group per channel.
 for layer in model.layers:
     layer.trainable = True
     if isinstance(layer, tf.keras.layers.BatchNormalization):
