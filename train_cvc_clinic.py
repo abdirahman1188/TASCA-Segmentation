@@ -1,26 +1,49 @@
+"""Train and evaluate one ResNet-101 U-Net + TASCA model on CVC-ClinicDB."""
 
-
+import argparse
+import hashlib
+import json
 import os
+import shutil
+import sys
+import threading
+from pathlib import Path
+
 os.environ['TF_GPU_ALLOCATOR'] = 'cuda_malloc_async'
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = next(
+    (parent for parent in (SCRIPT_DIR, *SCRIPT_DIR.parents) if (parent / "CVC-ClinicDB").is_dir()),
+    SCRIPT_DIR,
+)
+parser = argparse.ArgumentParser(description="Train one ResNet-101 + TASCA model on CVC-ClinicDB.")
+parser.add_argument("--dataset", type=Path, help="CVC-ClinicDB folder containing Original and Ground Truth.")
+parser.add_argument("--seed", type=int, default=42, help="Training seed. The frame split always uses 42.")
+parser.add_argument("--pipeline", choices=("tf-data", "epoch-seeded"), default="epoch-seeded",
+                    help="Choose the CVC shuffle or the MRI-style epoch and frame seeds.")
+parser.add_argument("--output-dir", type=Path, help="New directory for this run's checkpoints and reports.")
+args = parser.parse_args()
+if not 0 <= args.seed < 2**32:
+    parser.error("--seed must be in [0, 2**32).")
+SEED = args.seed
+SPLIT_SEED = 42
+RUN_VARIANT = ("resnet101_gn8_epoch_seeded" if args.pipeline == "epoch-seeded"
+               else "resnet101_gn8_trainable_fusion")
+RUN_DIR = (args.output_dir or PROJECT_ROOT / "CVC_GN8_results" / "single_runs" / RUN_VARIANT / f"seed_{SEED}").resolve()
 
-import random
+
 import numpy as np
 import pandas as pd
 import cv2
-import matplotlib.pyplot as plt
-from glob import glob
 from sklearn.model_selection import train_test_split
 
 import tensorflow as tf
 from tensorflow.keras import layers, models, backend as K
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
 
 from tensorflow.keras import layers, models
 from tensorflow.keras.layers import GroupNormalization
 
-plt.style.use("ggplot")
 
 print("TensorFlow version:", tf.__version__)
 
@@ -28,16 +51,15 @@ print("TensorFlow version:", tf.__version__)
 
 
 import os
-import glob
 from pathlib import Path
 
 # Dataset path
-DATASET_PATH = '/home/abdirahman/Brain-Dataset/CVC-ClinicDB'
+DATASET_PATH = str((args.dataset or PROJECT_ROOT / 'CVC-ClinicDB').expanduser().resolve())
 
 # ==========================================================
 # 🔧 GLOBAL CONFIGURATION: Set Variant Name for Saving once
 # ==========================================================
-VARIANT = 'CVC-Last-Full-April'  
+VARIANT = 'CVC-ResNet101-TASCA-GN8'
 def has_expected_structure(root):
     """Check if folder has the expected CVC-ClinicDB structure"""
     return (os.path.isdir(os.path.join(root, 'Original')) and
@@ -88,10 +110,6 @@ image_files = [pair[0] for pair in valid_pairs]
 mask_files = [pair[1] for pair in valid_pairs]
 
 
-
-
-
-
 # ==========================================================
 # ⚙️ Training Configuration - IMPROVED
 # ==========================================================
@@ -104,288 +122,23 @@ im_chan = 3  # RGB channels for colonoscopy images
 # Training parameters - OPTIMIZED FOR BETTER PERFORMANCE
 BATCH_SIZE = 8  
 EPOCHS = 200     
-SEED = 42
-POST_THRESH = 0.5
-POST_MIN_AREA = 64
-KEEP_LCC = True
-ENABLE_MIXED_PRECISION = False
-USE_TTA_ON_TEST = True
-
-# Set random seeds for reproducibility
-np.random.seed(SEED)
-tf.random.set_seed(SEED)
-random.seed(SEED)
+# Seed Python, NumPy and TensorFlow (including Keras initializers).
+tf.keras.utils.set_random_seed(SEED)
 
 print("="*70)
 print("⚙️  IMPROVED CONFIGURATION")
 print("="*70)
 print(f"Image size: {im_height}×{im_width}×{im_chan}")
-print(f"Batch size: {BATCH_SIZE} ✅ (IMPROVED: was 8, now 16)")
-print(f"Epochs: {EPOCHS} ✅ (IMPROVED: was 150, now 200)")
-print(f"Random seed: {SEED}")
-print(f"Post-processing threshold: {POST_THRESH}")
-print(f"Min area filter: {POST_MIN_AREA} pixels")
-print(f"Keep largest connected component: {KEEP_LCC}")
-print(f"Mixed precision: {ENABLE_MIXED_PRECISION}")
-print(f"Test-time augmentation: {USE_TTA_ON_TEST}")
+print(f"Stage 1 batch size: {BATCH_SIZE}")
+print(f"Total epoch budget: {EPOCHS}")
+print(f"Training seed: {SEED}, split seed: {SPLIT_SEED}")
+print(f"Run directory: {RUN_DIR}")
 print(f"Dataset path: {DATASET_PATH}")
 print("="*70)
-print("\n📈 IMPROVEMENTS APPLIED:")
-print("   1. Batch size 8→16 (better gradient estimates)")
-print("   2. Epochs 150→200 (more training time)")
-print("="*70)
 
-# Verify files were loaded correctly from cell 7
-print(f"\n📁 Dataset Status:")
-print(f"   Image files loaded: {len(image_files)}")
-print(f"   Mask files loaded: {len(mask_files)}")
-print(f"   Files validated from cell 7 ✅")
-
-
-
-
-# ==========================================================
-# 🔧 Robust Image Loading Functions (Multi-Fallback)
-# ==========================================================
-
-
-from PIL import Image, UnidentifiedImageError
-import numpy as np
-
-def _read_rgb(path):
-    """Read RGB image with multiple fallbacks. Returns uint8 RGB array."""
-    # Try PIL first (fast and simple for most cases)
-    try:
-        im = Image.open(path)
-        return np.array(im.convert('RGB'))
-    except Exception:
-        pass
-    
-    # Fallback: scikit-image
-    try:
-        import skimage.io as skio
-        arr = skio.imread(path)
-    except Exception:
-        # Final fallback: OpenCV
-        import cv2
-        arr = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-        if arr is None:
-            raise UnidentifiedImageError(f"cannot identify image file {path}")
-        if arr.ndim == 3 and arr.shape[-1] == 3:
-            arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
-    
-    # Normalize shape/channels
-    if arr.ndim == 2:
-        arr = np.stack([arr]*3, axis=-1)
-    if arr.shape[-1] == 4:
-        arr = arr[..., :3]
-    
-    # Normalize dtype to uint8
-    if arr.dtype == np.uint16:
-        arr = (arr.astype(np.float32) / 65535.0 * 255.0).astype(np.uint8)
-    elif np.issubdtype(arr.dtype, np.floating):
-        arr = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
-    elif arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
-    
-    return arr
-
-def _read_mask_gray(path):
-    """Read grayscale mask with multiple fallbacks. Returns binary uint8 {0,1}."""
-    # Try PIL first
-    try:
-        m = Image.open(path).convert('L')
-        arr = np.array(m)
-    except Exception:
-        # Fallback: scikit-image
-        try:
-            import skimage.io as skio
-            arr = skio.imread(path)
-        except Exception:
-            # Final fallback: OpenCV
-            import cv2
-            arr = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-            if arr is None:
-                raise UnidentifiedImageError(f"cannot identify image file {path}")
-            if arr.ndim == 3:
-                arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
-    
-    # Binarize mask robustly across dtypes
-    if arr.dtype == np.uint8:
-        bin_mask = (arr >= 127).astype(np.uint8)
-    elif arr.dtype == np.uint16:
-        bin_mask = (arr > 0).astype(np.uint8)
-    else:
-        bin_mask = (arr.astype(np.float32) > 0.5).astype(np.uint8)
-    
-    return bin_mask
-
-print("✅ Robust image loading functions defined:")
-print("   - _read_rgb(): PIL → skimage → OpenCV fallback")
-print("   - _read_mask_gray(): Binarizes masks robustly")
-
-# ==========================================================
-# 🖼️ Visualization: Sample Image-Mask Pairs (RGB)
-# ==========================================================
-import matplotlib.pyplot as plt
-import numpy as np
-import os
-
-# Note: We'll use the robust _read_rgb and _read_mask_gray functions
-# that are defined in cell 16, which have PIL → skimage → OpenCV fallbacks
-
-def plot_pairs(rows, cols, image_list, mask_list):
-    """
-    Visualize RGB colonoscopy images with corresponding masks.
-    Uses robust multi-fallback loading (same as Tri_parallel).
-    """
-    n_samples = min(rows * cols, len(image_list))
-    
-    # Read images with robust loading
-    raw_imgs, raw_msks, used_files = [], [], []
-    skipped = []
-    
-    for i in range(n_samples):
-        img_path = image_list[i]
-        mask_path = mask_list[i]
-        try:
-            # Use the robust readers from cell 16
-            img = _read_rgb(img_path)
-            msk = _read_mask_gray(mask_path)
-            raw_imgs.append(img)
-            raw_msks.append(msk)
-            used_files.append(os.path.basename(img_path))
-        except Exception as e:
-            skipped.append((os.path.basename(img_path), str(e)))
-    
-    if len(raw_imgs) == 0:
-        raise RuntimeError(f"All selected files failed to read. Errors: {skipped[:3]}")
-    
-    if skipped:
-        print(f"⚠️ Skipped {len(skipped)} unreadable files: {[s[0] for s in skipped]}")
-    
-    # Plot grid
-    R = len(raw_imgs)
-    fig, axes = plt.subplots(R, 2, figsize=(12, 3 * R))
-    
-    if R == 1:
-        axes = axes.reshape(1, -1)
-    
-    for i in range(R):
-        # Display RGB image
-        axes[i, 0].imshow(raw_imgs[i])
-        axes[i, 0].set_title(f'RGB Image {i+1}: {used_files[i]}', fontsize=9)
-        axes[i, 0].axis('off')
-        
-        # Display binary mask
-        axes[i, 1].imshow(raw_msks[i], cmap='gray')
-        axes[i, 1].set_title(f'Mask {i+1}', fontsize=9)
-        axes[i, 1].axis('off')
-    
-    plt.tight_layout()
-    plt.show()
-
-# Visualize some samples
-print("📊 Visualizing CVC-ClinicDB RGB colonoscopy samples...")
-print(f"Total files available: {len(image_files)}")
-
-if len(image_files) > 0:
-    plot_pairs(9, 1, image_files[:9], mask_files[:9])  # Show first 9 pairs
-    print("✅ Should see COLOR colonoscopy images (reddish/pink tissue)")
-else:
-    print("❌ No images to visualize!")
-
-
-# ==========================================================
-# 🖼️ Visualize Sample RGB Colonoscopy Images (Grid)
-# ==========================================================
-import numpy as np
-
-print(f"\n🎨 Visualizing sample RGB colonoscopy images...")
-print(f"Total images loaded: {len(image_files)}")
-
-if len(image_files) == 0:
-    print("❌ ERROR: No images found! Check DATASET_PATH.")
-else:
-    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
-    axes = axes.flatten()
-    
-    # Show first 6 images using robust loader
-    for i in range(min(6, len(image_files))):
-        try:
-            # Use robust _read_rgb from cell 16
-            img_arr = _read_rgb(image_files[i])
-            
-            axes[i].imshow(img_arr)
-            axes[i].set_title(f"Frame {os.path.basename(image_files[i])}", fontsize=10)
-            axes[i].axis('off')
-        except Exception as e:
-            axes[i].text(0.5, 0.5, f'Error: {str(e)[:30]}', ha='center', va='center')
-            axes[i].axis('off')
-    
-    plt.tight_layout()
-    plt.show()
-    print(f"✅ RGB colonoscopy images displayed above")
-    print(f"   Should show COLOR images (reddish/pink tissue)")
-    print(f"   If grayscale, there's a preprocessing bug!")
-
-
-# ==========================================================
-# 🎨 Visualize RGB Images with Polyp Mask Overlays
-# ==========================================================
-import numpy as np
-
-print("\n🎨 Visualizing RGB images with polyp mask overlays...")
-
-if len(image_files) == 0:
-    print("❌ ERROR: No images found!")
-elif len(image_files) < 3:
-    print(f"⚠️ Only {len(image_files)} images available, showing all...")
-    sample_indices = list(range(len(image_files)))
-else:
-    # Randomly select 3 samples
-    sample_indices = np.random.choice(len(image_files), 3, replace=False)
-
-if len(image_files) > 0:
-    fig, axes = plt.subplots(len(sample_indices), 3, figsize=(15, 5 * len(sample_indices)))
-    
-    if len(sample_indices) == 1:
-        axes = axes.reshape(1, -1)
-    
-    for i, idx in enumerate(sample_indices):
-        try:
-            # Use robust readers from cell 16
-            img_arr = _read_rgb(image_files[idx])
-            mask_bin = _read_mask_gray(mask_files[idx])
-            
-            # Create overlay (red channel for polyp region)
-            overlay = img_arr.copy()
-            overlay[:, :, 0] = np.where(mask_bin > 0, 255, overlay[:, :, 0])  # Red overlay
-            
-            # Display original RGB image
-            axes[i, 0].imshow(img_arr)
-            axes[i, 0].set_title(f'RGB Image {idx+1}', fontsize=10)
-            axes[i, 0].axis('off')
-            
-            # Display binary mask
-            axes[i, 1].imshow(mask_bin, cmap='gray')
-            axes[i, 1].set_title(f'Polyp Mask', fontsize=10)
-            axes[i, 1].axis('off')
-            
-            # Display overlay
-            axes[i, 2].imshow(overlay)
-            axes[i, 2].set_title(f'Polyp Region (Red)', fontsize=10)
-            axes[i, 2].axis('off')
-            
-        except Exception as e:
-            print(f"Error loading image {idx}: {e}")
-    
-    plt.tight_layout()
-    plt.show()
-    print("✅ RGB overlays displayed (polyp regions highlighted in red)")
-
-
-
+# Preserve the NumPy RNG position from the recorded training run.
+if len(image_files) >= 3:
+    np.random.choice(len(image_files), 3, replace=False)
 
 
 # Robust TIFF loader with PIL → skimage → OpenCV fallbacks and dtype normalization
@@ -541,12 +294,8 @@ def load_polyp_dataset_fast(folder, target_size=(256, 256), max_images=None):
     return X, Y
 
 
-
-
-
-
 # ==========================================================
-# 🥇 SOTA METRICS & LOSS FUNCTIONS (Upgraded) - SHAPE FIXED
+# Training metrics and structure loss
 # ==========================================================
 import tensorflow as tf
 from tensorflow.keras import backend as K
@@ -559,6 +308,17 @@ def dice_coef_per_image(y_true, y_pred, smooth=1e-6):
     union = K.sum(y_true, axis=[1, 2, 3]) + K.sum(y_pred, axis=[1, 2, 3])
     return K.mean((2. * intersection + smooth) / (union + smooth))
 
+
+@tf.keras.utils.register_keras_serializable(package="CVC")
+def hard_dice_per_frame(y_true, y_pred):
+    """One raw Dice value per frame so Keras weights the last batch correctly."""
+    truth = tf.cast(y_true > 0.5, tf.float32)
+    prediction = tf.cast(y_pred > 0.5, tf.float32)
+    axes = (1, 2, 3)
+    intersection = tf.reduce_sum(truth * prediction, axis=axes)
+    denominator = tf.reduce_sum(truth + prediction, axis=axes)
+    return 2.0 * intersection / (denominator + 1e-6)
+
 def iou_coef(y_true, y_pred, smooth=1e-6):
     y_true = K.cast(y_true, 'float32')
     y_pred = K.cast(y_pred, 'float32')
@@ -568,7 +328,7 @@ def iou_coef(y_true, y_pred, smooth=1e-6):
 
 
 def mae_metric(y_true, y_pred):
-    """Mean Absolute Error (Required by reviewers for polyp validation)"""
+    """Mean absolute error over pixels."""
     y_true = K.cast(y_true, 'float32')
     y_pred = K.cast(y_pred, 'float32')
     return tf.reduce_mean(tf.abs(y_true - y_pred))
@@ -582,7 +342,7 @@ def structure_loss(y_true, y_pred):
     mask_blurred = tf.nn.avg_pool2d(y_true, ksize=31, strides=1, padding='SAME')
     weight = 1.0 + 5.0 * tf.abs(mask_blurred - y_true)
 
-    # 🔧 FIX: Use K.binary_crossentropy for numerical stability (prevents log(0) crashes and gradient death)
+    # Use Keras binary cross-entropy for numerical stability.
     bce = K.binary_crossentropy(y_true, y_pred)
     # Ensure dimensions align
     if len(bce.shape) == 3:
@@ -599,7 +359,7 @@ def structure_loss(y_true, y_pred):
     return tf.reduce_mean(wbce + wiou)
 
 print("="*70)
-print("✅ SOTA LOSS FUNCTIONS CONFIGURED (Shapes Verified)")
+print("Training metrics and structure loss")
 print("="*70)
 print("🎯 ACTIVE LOSS: Structure-Aware Loss (wBCE + wIoU)")
 print("="*70)
@@ -636,31 +396,8 @@ print(f"   - Normalized to [0,1] range")
 print(f"   - 3 color channels (RGB)")
 
 
-# ==========================================================
-# 🎨 Step 3: Visualize Random RGB Colonoscopy Slices
-# ==========================================================
-import matplotlib.pyplot as plt
-import numpy as np
-
-print("🎨 Visualizing loaded RGB colonoscopy images from dataset...")
-for i in np.random.choice(len(X), 5, replace=False):
-    fig, ax = plt.subplots(1, 2, figsize=(10, 5))
-    
-    # Display RGB colonoscopy image (should be in color!)
-    ax[0].imshow(X[i])
-    ax[0].set_title("RGB Colonoscopy Image", fontsize=12)
-    ax[0].axis('off')
-    
-    # Display polyp mask
-    ax[1].imshow(Y[i].squeeze(), cmap='gray')
-    ax[1].set_title("Polyp Mask", fontsize=12)
-    ax[1].axis('off')
-    
-    plt.tight_layout()
-    plt.show()
-
-print("✅ If images above are in COLOR (reddish/pink tissue), RGB is correct!")
-print("❌ If images above are GRAYSCALE, there's a preprocessing issue!")
+# Preserve the second NumPy draw made before training in the recorded run.
+np.random.choice(len(X), 5, replace=False)
 
 
 # ==========================================================
@@ -670,25 +407,6 @@ print('Image dtype/range:', X.dtype, X.min(), X.max())
 print('Mask unique values:', np.unique(Y)[:10])
 print('Any positive pixels?', (Y > 0).any())
 print('Positive fraction:', Y.mean())
-
-
-
-AUTOTUNE = tf.data.AUTOTUNE
-
-def make_train_ds(X, Y, batch_size):
-    ds = (tf.data.Dataset.from_tensor_slices((X, Y))
-          .shuffle(min(len(X), 4096), reshuffle_each_iteration=True)
-          .map(tf_augment, num_parallel_calls=AUTOTUNE)   # <— Albumentations here
-          .batch(batch_size, drop_remainder=False)
-          .prefetch(AUTOTUNE))
-    return ds
-
-def make_eval_ds(X, Y, batch_size):
-    ds = (tf.data.Dataset.from_tensor_slices((X, Y))
-          .batch(batch_size, drop_remainder=False)
-          .prefetch(AUTOTUNE))
-    return ds
-
 
 
 # ==========================================================
@@ -715,7 +433,7 @@ AUG = A.Compose([
         A.GaussianBlur(blur_limit=(3, 5), p=1.0),
         A.MedianBlur(blur_limit=3, p=1.0),
     ], p=0.2),
-], is_check_shapes=False) # Suppress shape warnings since we handle resizing separately
+], is_check_shapes=False, seed=SEED)
 
 print("✅  Albumentations pipeline ready!")
 print("   - Includes Elastic Transformations")
@@ -754,11 +472,8 @@ def tf_augment(image, mask):
     return aug_img, aug_msk
 
 
-
-
-
 # ==========================================================
-# U-Net + ASPP + TASCA attention + edge head + deep sup
+# ResNet-101 U-Net with TASCA attention
 # ==========================================================
 
 
@@ -827,7 +542,8 @@ def tri_parallel_attention(x):
     c = channel_attention_cbam(x, ratio=8)
 
     f = layers.Add()([a,s,c])
-    f = layers.GroupNormalization(groups=-1)(f); f = layers.Activation('relu')(f)
+    f = layers.GroupNormalization(groups=8)(f)
+    f = layers.Activation('relu')(f)
     y = layers.Add()([x, f])
     return layers.Activation('relu')(y)
 
@@ -845,22 +561,6 @@ def up_block(x, skip, f):
     
     x = layers.Concatenate()([x, layers.Multiply()([skip_proj, gate])])
     return conv_block(x, f)
-
-def build_unet_tasca_simple(num_classes=1):
-    inputs = layers.Input((im_height, im_width, 3))
-    c1 = conv_block(inputs, 64);  c1a = tri_parallel_attention(c1);  c1a = layers.SpatialDropout2D(0.2)(c1a); p1 = layers.MaxPooling2D()(c1a)
-    c2 = conv_block(p1, 128);     c2a = tri_parallel_attention(c2);  c2a = layers.SpatialDropout2D(0.2)(c2a); p2 = layers.MaxPooling2D()(c2a)
-    c3 = conv_block(p2, 256);     c3a = tri_parallel_attention(c3);  p3 = layers.MaxPooling2D()(c3a)
-    c4 = conv_block(p3, 512);     c4a = tri_parallel_attention(c4);  p4 = layers.MaxPooling2D()(c4a)
-    bn = conv_block(p4, 1024)
-
-    u6 = up_block(bn, c4a, 512)
-    u7 = up_block(u6, c3a, 256)
-    u8 = up_block(u7, c2a, 128)
-    u9 = up_block(u8, c1a, 64)
-
-    out_main = layers.Conv2D(num_classes, 1, activation='sigmoid', name='out_main')(u9)
-    return models.Model(inputs, out_main, name='unet_tasca_simple')
 
 def build_resnet101_tasca(num_classes=1, freeze_encoder=True):
     inputs = layers.Input((im_height, im_width, 3))
@@ -899,8 +599,7 @@ def build_resnet101_tasca(num_classes=1, freeze_encoder=True):
     # Final Upsample to match 352x352 (ResNet drops resolution early)
     u10 = layers.UpSampling2D((2, 2), interpolation='bilinear')(u9)
     
-    # Deep Supervision (Optional but recommended for 94%+)
-    # We use sigmoid here for the final prediction
+    # Single binary segmentation output.
     out_main = layers.Conv2D(num_classes, 1, activation=None, name='logits')(u10)
     out_final = layers.Activation('sigmoid', name='out_main')(out_main)
     
@@ -926,14 +625,23 @@ print(f"   Total images: {len(X)}")
 print(f"   Target: 70% train, 20% val, 10% test")
 
 # 70% train, 30% temp (which we'll split into 20% val + 10% test)
-X_train, X_temp, Y_train, Y_temp = train_test_split(
-    X, Y, test_size=0.3, random_state=42
+train_indices, temp_indices = train_test_split(
+    np.arange(len(X)), test_size=0.3, random_state=SPLIT_SEED
 )
 
 # Split temp into: 66.67% val (20% of total) and 33.33% test (10% of total)
-X_val, X_test, Y_val, Y_test = train_test_split(
-    X_temp, Y_temp, test_size=0.3333, random_state=42
+val_indices, test_indices = train_test_split(
+    temp_indices, test_size=0.3333, random_state=SPLIT_SEED
 )
+X_train, Y_train = X[train_indices], Y[train_indices]
+X_val, Y_val = X[val_indices], Y[val_indices]
+X_test, Y_test = X[test_indices], Y[test_indices]
+if len(image_files) != len(X):
+    raise ValueError("Loaded frame count does not match the image filenames.")
+split_manifest = {
+    split: [Path(image_files[i]).name for i in indices]
+    for split, indices in (("train", train_indices), ("validation", val_indices), ("test", test_indices))
+}
 
 # Ensure masks have correct shape
 if Y_train.ndim == 3:
@@ -959,16 +667,62 @@ print(f"   Val polyp fraction:   {Y_val.mean():.5f}")
 print(f"   Test polyp fraction:  {Y_test.mean():.5f}")
 
 
-
-
-
-
 AUTOTUNE = tf.data.AUTOTUNE
 
-def make_train_ds(X, Y, batch_size):
+_AUGMENTATION_LOCK = threading.Lock()
+
+
+class EpochSeededTrainingDataset(tf.keras.utils.PyDataset):
+    """Use the MRI sample-order and RNG formulas with the CVC arrays and transforms."""
+
+    def __init__(self, images, masks, batch_size, seed, first_epoch):
+        super().__init__(workers=1, use_multiprocessing=False, max_queue_size=1)
+        self.images, self.masks = images, masks
+        self.batch_size, self.seed = batch_size, seed
+        self.first_epoch = first_epoch
+        self.set_epoch(first_epoch)
+
+    def __len__(self):
+        return (len(self.images) + self.batch_size - 1) // self.batch_size
+
+    def set_epoch(self, epoch):
+        generator = np.random.default_rng(np.random.SeedSequence([self.seed, epoch, 13579]))
+        # Use one snapshot so a batch sees the same epoch as its permutation.
+        self.order = (epoch, generator.permutation(len(self.images)))
+
+    def __getitem__(self, batch_index):
+        if not 0 <= batch_index < len(self):
+            raise IndexError(batch_index)
+        epoch, order = self.order
+        start = batch_index * self.batch_size
+        indices = order[start:start + self.batch_size]
+        images, masks = [], []
+        with _AUGMENTATION_LOCK:
+            for index in indices:
+                sample_seed = np.random.SeedSequence([self.seed, epoch, int(index), 24680])
+                AUG.set_random_seed(int(sample_seed.generate_state(1, dtype=np.uint64)[0]))
+                image, mask = process_data(self.images[index], self.masks[index])
+                images.append(image)
+                masks.append(mask)
+        return np.stack(images), np.stack(masks)
+
+
+class SetTrainingEpoch(tf.keras.callbacks.Callback):
+    def __init__(self, dataset):
+        super().__init__()
+        self.dataset = dataset
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self.dataset.set_epoch(self.dataset.first_epoch + epoch)
+
+
+def make_train_ds(X, Y, batch_size, first_epoch=0):
+    if args.pipeline == "epoch-seeded":
+        return EpochSeededTrainingDataset(X, Y, batch_size, SEED, first_epoch)
     ds = (tf.data.Dataset.from_tensor_slices((X, Y))
-          .shuffle(min(len(X), 4096), reshuffle_each_iteration=True)
-          .map(tf_augment, num_parallel_calls=AUTOTUNE)   # <— Albumentations here
+          .shuffle(min(len(X), 4096), seed=SEED, reshuffle_each_iteration=True)
+          # The shared Albumentations RNG must advance in shuffled frame order.
+          .map(tf_augment, num_parallel_calls=1)
           .batch(batch_size, drop_remainder=False)
           .prefetch(AUTOTUNE))
     return ds
@@ -991,7 +745,6 @@ print("Test:", X_test.shape, Y_test.shape)
 print("Positive slice fraction:", Y_train.mean())
 
 
-
 #opt = tf.keras.optimizers.Adam(learning_rate=learning_rate)
 #model.compile(optimizer=opt, loss=dice_loss, metrics=['accuracy', iou_coef, dice_coef])
 
@@ -1005,6 +758,13 @@ print("Positive slice fraction:", Y_train.mean())
 # ==========================================================
 
 import tensorflow as tf
+
+RUN_DIR.mkdir(parents=True, exist_ok=False)
+shutil.copyfile(__file__, RUN_DIR / 'training_source.py')
+manifest_json = json.dumps(split_manifest, indent=2) + '\n'
+(RUN_DIR / 'split_manifest.json').write_text(manifest_json)
+BEST_MODEL = RUN_DIR / f'best_model_{VARIANT}.keras'
+BEST_RAW_WEIGHTS = RUN_DIR / 'best_raw_macro_dice.weights.h5'
 
 # Build model — freeze encoder for now
 model = build_resnet101_tasca(num_classes=1, freeze_encoder=True)
@@ -1020,10 +780,10 @@ optimizer_stage1 = tf.keras.optimizers.AdamW(
     amsgrad=True
 )
 
-# ✅ UPDATED: Compile using the SOTA Structure Loss & MAE Metric
+# Compile the model for stage 1
 model.compile(
     optimizer=optimizer_stage1,
-    loss=structure_loss, # <--- Changed from dice_bce_loss
+    loss=structure_loss,
     metrics=[dice_coef_per_image, iou_coef, mae_metric, 'accuracy'] # <--- Added mae_metric
 )
 
@@ -1046,21 +806,62 @@ import tensorflow.keras.backend as K
 STAGE_1_EPOCHS = 20
 STAGE_2_EPOCHS = max(10, EPOCHS - STAGE_1_EPOCHS)  # Defaulting appropriately based on total EPOCHS
 
-# Monitoring the most rigorous metric per user's 94 Dice goal
 monitor_metric = "val_dice_coef_per_image"
+raw_monitor = "val_raw_macro_dice"
+
+protocol = {
+    "dataset": "CVC-ClinicDB",
+    "model": "ImageNet ResNet-101 + TASCA",
+    "fusion_groups": 8,
+    "stage2_normalization": "Fusion GN8 scale and offset trainable. Encoder BatchNorm and decoder GroupNorm frozen.",
+    "training_seed": SEED,
+    "split_seed": SPLIT_SEED,
+    "split_type": "frame-level 70/20/10",
+    "split_counts": {split: len(names) for split, names in split_manifest.items()},
+    "split_manifest_sha256": hashlib.sha256(manifest_json.encode()).hexdigest(),
+    "source_sha256": hashlib.sha256((RUN_DIR / "training_source.py").read_bytes()).hexdigest(),
+    "input_shape": [im_height, im_width, im_chan],
+    "pipeline": args.pipeline,
+    "augmentation": ("Original CVC transforms, augmentation seed derived from training seed, epoch and frame index"
+                     if args.pipeline == "epoch-seeded" else
+                     "Original CVC transforms, seeded Albumentations with serial map"),
+    "training_order": ("Epoch-seeded NumPy permutations continued across both training stages"
+                       if args.pipeline == "epoch-seeded" else "Seeded tf.data shuffle every iteration"),
+    "tensorflow_op_determinism_requested": False,
+    "loss": "structure_loss (weighted BCE + weighted IoU)",
+    "checkpoint_monitor": raw_monitor,
+    "secondary_checkpoint_monitor": monitor_metric,
+    "early_stopping_and_lr_monitor": monitor_metric,
+    "evaluation": "Evaluate the checkpoint with the highest validation macro Dice "
+                  "using raw masks at probability > 0.5.",
+    "stages": [
+        {"max_epochs": STAGE_1_EPOCHS, "batch_size": BATCH_SIZE, "initial_lr": 1e-3},
+        {"max_epochs": STAGE_2_EPOCHS, "batch_size": 4, "initial_lr": 1e-4},
+    ],
+    "runtime": {
+        "python": sys.version,
+        "tensorflow": tf.__version__,
+        "albumentations": A.__version__,
+        "opencv": cv2.__version__,
+        "numpy": np.__version__,
+        "pillow": Image.__version__,
+    },
+}
+(RUN_DIR / "protocol.json").write_text(json.dumps(protocol, indent=2, allow_nan=False) + '\n')
 
 print("="*70)
 print("🚀 Starting STAGE 1 Training (Frozen Encoder)")
 print("="*70)
 print(f"   Epochs:     {STAGE_1_EPOCHS}")
 print(f"   Batch size: {BATCH_SIZE}")
-print(f"   Saves to:   best_model_{VARIANT}.keras")
+print(f"   Saves to:   {BEST_MODEL}")
 print("="*70)
 
 cbs_stage1 = [
+    tf.keras.callbacks.CSVLogger(RUN_DIR / "stage1_history.csv"),
     # It's safer to save best on both stages 
     ModelCheckpoint(
-        filepath=f"best_model_{VARIANT}.keras",
+        filepath=BEST_MODEL,
         monitor=monitor_metric,
         mode="max",
         save_best_only=True,
@@ -1074,15 +875,17 @@ cbs_stage1 = [
         verbose=1
     )
 ]
+if isinstance(train_ds, EpochSeededTrainingDataset):
+    cbs_stage1.insert(0, SetTrainingEpoch(train_ds))
 
 history_stage1 = model.fit(
     train_ds,
     validation_data=val_ds,
     epochs=STAGE_1_EPOCHS,
     callbacks=cbs_stage1,
+    shuffle=False,
     verbose=1
 )
-
 
 
 # ==========================================================
@@ -1099,41 +902,59 @@ print("="*70)
 # Unfreezing the 23 Million parameter ResNet backbone at 352x352 takes 3x more VRAM.
 print("📉 Re-batching datasets to Batch Size 4 to avoid GPU OOM crashes...")
 # make_train_ds and make_eval_ds from earlier cells:
-train_ds_stage2 = make_train_ds(X_train, Y_train, 4)
+train_ds_stage2 = make_train_ds(X_train, Y_train, 4, first_epoch=len(history_stage1.epoch))
 val_ds_stage2 = make_eval_ds(X_val, Y_val, 4)
 
 print("🔓 STAGE 2: Unfreezing Encoder for End-to-End Fine-Tuning")
 
-# Unfreeze the backbone
+# Keep only the four fusion GroupNorm layers trainable among normalization layers.
+# The decoder GroupNorm uses one group per channel, distinct from the GN8 fusion.
 for layer in model.layers:
     layer.trainable = True
-    # Freeze BatchNorm to prevent unlearning ImageNet pixel normalization
-    if isinstance(layer, tf.keras.layers.BatchNormalization) or isinstance(layer, GroupNormalization):
+    if isinstance(layer, tf.keras.layers.BatchNormalization):
         layer.trainable = False
+    elif isinstance(layer, GroupNormalization):
+        layer.trainable = layer.groups == 8
 
-# 🔧 FIX: Remove CosineDecay and use a slightly higher initial LR with Plateau Reduction
+trainable_fusion_layers = [
+    layer.name for layer in model.layers
+    if isinstance(layer, GroupNormalization) and layer.trainable
+]
+print("Stage 2 trainable fusion GroupNorm layers:", ", ".join(trainable_fusion_layers))
+
+# Use the stage-2 learning rate with plateau reduction.
 optimizer_stage2 = tf.keras.optimizers.AdamW(
     learning_rate=1e-4,  # Increased from 1e-5 to break the plateau
     weight_decay=1e-4,
     amsgrad=True
 )
 
-# ✅ UPDATED: Compiling again to ensure SOTA loss propagates through STAGE 2
+# Compile the model for stage 2
 model.compile(
     optimizer=optimizer_stage2, 
-    loss=structure_loss, # <--- Changed from dice_bce_loss
-    metrics=[dice_coef_per_image, iou_coef, mae_metric, 'accuracy'] 
+    loss=structure_loss,
+    metrics=[dice_coef_per_image, iou_coef, mae_metric, 'accuracy',
+             tf.keras.metrics.MeanMetricWrapper(hard_dice_per_frame, name="raw_macro_dice")]
 )
 
 cbs_stage2 = [
+    tf.keras.callbacks.CSVLogger(RUN_DIR / "stage2_history.csv"),
     ModelCheckpoint(
-        filepath=f"best_model_{VARIANT}.keras",
+        filepath=BEST_MODEL,
         monitor=monitor_metric,
         mode="max",
         save_best_only=True,
         verbose=1
     ),
-    # 🌟 NEW: Dynamically drops the learning rate when the model gets stuck
+    ModelCheckpoint(
+        filepath=BEST_RAW_WEIGHTS,
+        monitor=raw_monitor,
+        mode="max",
+        save_best_only=True,
+        save_weights_only=True,
+        verbose=1,
+    ),
+    # Reduce the learning rate when validation Dice plateaus.
     tf.keras.callbacks.ReduceLROnPlateau(
         monitor=monitor_metric,
         mode="max",
@@ -1150,6 +971,8 @@ cbs_stage2 = [
         verbose=1
     )
 ]
+if isinstance(train_ds_stage2, EpochSeededTrainingDataset):
+    cbs_stage2.insert(0, SetTrainingEpoch(train_ds_stage2))
 
 print(f"🚀 Starting STAGE 2 Training for {STAGE_2_EPOCHS} epochs")
 
@@ -1158,29 +981,15 @@ history_stage2 = model.fit(
     validation_data=val_ds_stage2,
     epochs=STAGE_2_EPOCHS,
     callbacks=cbs_stage2,
+    shuffle=False,
     verbose=1
 )
 
 print("\n" + "="*70)
 print("✅ 2-STAGE TRAINING COMPLETE — ResNet-101 + TASCA")
-print(f"   Best model: best_model_{VARIANT}.keras")
+print(f"   Soft validation Dice checkpoint: {BEST_MODEL}")
+print(f"   Raw macro validation Dice weights: {BEST_RAW_WEIGHTS}")
 print("="*70)
-
-# ==========================================================
-# 💾 Save Trained Models (Polyp Segmentation)
-# ==========================================================
-
-# Save full model (recommended format)
-model.save(f'final_model_{VARIANT}.keras')
-
-# Save weights only (FIXED: must end in .weights.h5)
-model.save_weights(f'final_weights_{VARIANT}.weights.h5')
-
-print(f"✅ Models saved:")
-print(f"   - Full model: final_model_{VARIANT}.keras")
-print(f"   - Weights only: final_weights_{VARIANT}.weights.h5")
-print(f"   - Best model: best_model_polyp.keras (from checkpoint)")
-
 
 # ==========================================================
 # ✅ Step 1: Evaluate model on validation and test sets
@@ -1235,18 +1044,38 @@ def _per_image_metrics(y_true, y_pred_bin, eps=1e-6):
         'Accuracy_global': acc_global,
     }
 
-# Reuse predictions from Cell 40 if available; otherwise infer once.
+def overlap_summary(overlap):
+    return {key: value for key, value in overlap.items() if np.isscalar(value)}
+
+
+def predict_frames(images, masks):
+    predictions = model.predict(images, batch_size=4, verbose=1)
+    if predictions.shape != masks.shape or not np.isfinite(predictions).all():
+        raise ValueError("Invalid shape or nonfinite values in model predictions.")
+    return predictions
+
+
+# Evaluate the checkpoint selected by validation macro Dice.
 threshold_std = 0.5
-if 'preds_val' not in globals() or 'preds_test' not in globals():
-    print('ℹ️ Predictions not found from Cell 40. Running inference now...')
-    preds_val = model.predict(X_val, batch_size=4, verbose=1)
-    preds_test = model.predict(X_test, batch_size=4, verbose=1)
+raw_scores = history_stage2.history[raw_monitor]
+raw_epoch = int(np.argmax(raw_scores))
+
+model.load_weights(BEST_RAW_WEIGHTS)
+print(f"Evaluating raw-macro-Dice-best checkpoint at stage 2 epoch {raw_epoch + 1}")
+preds_val = predict_frames(X_val, Y_val)
+preds_test = predict_frames(X_test, Y_test)
 
 val_bin_std = (preds_val > threshold_std).astype(np.uint8)
 test_bin_std = (preds_test > threshold_std).astype(np.uint8)
 
 val_std = _per_image_metrics(Y_val, val_bin_std)
 test_std = _per_image_metrics(Y_test, test_bin_std)
+if abs(val_std["mDice"] - raw_scores[raw_epoch]) > 1e-4:
+    print("Validation Dice differs between checkpoint selection and re-evaluation.")
+
+model.save(RUN_DIR / f'final_model_{VARIANT}.keras')
+model.save_weights(RUN_DIR / f'final_weights_{VARIANT}.weights.h5')
+print(f"Saved the validation-selected model in {RUN_DIR}")
 
 print('=' * 70)
 print('📊 STANDARD REPORTABLE METRICS (PER-IMAGE / MACRO)')
@@ -1267,6 +1096,73 @@ print('=' * 70)
 # Keep canonical report dicts
 report_std = {
     'threshold': float(threshold_std),
-    'val': {k: float(v) if np.isscalar(v) else v.tolist() for k, v in val_std.items() if k not in ['dice_per_image', 'iou_per_image']},
-    'test': {k: float(v) if np.isscalar(v) else v.tolist() for k, v in test_std.items() if k not in ['dice_per_image', 'iou_per_image']},
+    'val': overlap_summary(val_std),
+    'test': overlap_summary(test_std),
+    'checkpoint': BEST_RAW_WEIGHTS.name,
+    'selected_stage2_epoch': raw_epoch + 1,
+    'checkpoint_monitor': raw_monitor,
+    'validation_selection_score': float(raw_scores[raw_epoch]),
 }
+
+
+# Boundary metrics on the same thresholded masks as Dice and IoU.
+from scipy import ndimage
+
+
+def boundary_scores(truth, prediction, tolerance=2):
+    """Measure 2D contours at the resized image resolution."""
+    truth = truth[..., 0].astype(bool)
+    prediction = prediction[..., 0].astype(bool)
+    if not truth.any() or not prediction.any():
+        both_empty = not truth.any() and not prediction.any()
+        return {"boundary_f1": float(both_empty), "hd95_pixels": None, "assd_pixels": None}
+
+    structure = ndimage.generate_binary_structure(2, 1)
+    true_edge = truth ^ ndimage.binary_erosion(truth, structure=structure)
+    pred_edge = prediction ^ ndimage.binary_erosion(prediction, structure=structure)
+    pred_to_true = ndimage.distance_transform_edt(~true_edge)[pred_edge]
+    true_to_pred = ndimage.distance_transform_edt(~pred_edge)[true_edge]
+    precision = np.mean(pred_to_true <= tolerance)
+    recall = np.mean(true_to_pred <= tolerance)
+    return {
+        "boundary_f1": float(2 * precision * recall / (precision + recall)) if precision + recall else 0.0,
+        "hd95_pixels": float(max(np.percentile(pred_to_true, 95), np.percentile(true_to_pred, 95))),
+        "assd_pixels": float((pred_to_true.sum() + true_to_pred.sum()) / (pred_to_true.size + true_to_pred.size)),
+    }
+
+
+for split, short_name, truth, probs, binary, overlap in (
+    ("validation", "val", Y_val, preds_val, val_bin_std, val_std),
+    ("test", "test", Y_test, preds_test, test_bin_std, test_std),
+):
+    filenames = split_manifest[split]
+    rows = pd.DataFrame([boundary_scores(y, p) for y, p in zip(truth, binary)])
+    rows.insert(0, "frame", filenames)
+    rows["dice"] = overlap["dice_per_image"]
+    rows["iou"] = overlap["iou_per_image"]
+    rows.to_csv(RUN_DIR / f"{split}_per_frame.csv", index=False)
+    np.savez_compressed(RUN_DIR / f"{split}_predictions.npz",
+                        filenames=filenames, probabilities=probs, masks=truth.astype(np.uint8))
+    finite_distances = rows["hd95_pixels"].dropna()
+    report_std[short_name].update(
+        frames=len(rows),
+        boundary_f1_at_2px=float(rows["boundary_f1"].mean()),
+        hd95_pixels_finite_only=float(finite_distances.mean()) if len(finite_distances) else None,
+        assd_pixels_finite_only=float(rows["assd_pixels"].mean()) if len(finite_distances) else None,
+        finite_boundary_frames=len(finite_distances),
+    )
+
+report_std.update(
+    training_seed=SEED,
+    split_seed=SPLIT_SEED,
+    training_pipeline=args.pipeline,
+    aggregation="Macro Dice/IoU average per frame; global Dice/IoU pool pixels.",
+    inference="Raw sigmoid probabilities, strict > 0.5; no TTA or post-processing.",
+    boundary_convention="Distances in resized pixels; HD95 is max of directed percentiles; "
+                        "ASSD pools directed distances. Distance means exclude empty contours. "
+                        "Boundary F1 counts a single empty contour as 0 and both empty as 1.",
+    epochs_completed=[len(history_stage1.epoch), len(history_stage2.epoch)],
+    parameters=int(model.count_params()),
+)
+(RUN_DIR / "result.json").write_text(json.dumps(report_std, indent=2, allow_nan=False) + '\n')
+print("Saved overlap, boundary and per-frame reports in", RUN_DIR)
